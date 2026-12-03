@@ -1,7 +1,7 @@
 //! Adapt `longshore` S3 I/O to SlateDB's `object_store::ObjectStore` trait.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
@@ -19,7 +19,7 @@ use longshore::store::erase::KEYS_MAX;
 use longshore::store::list::{unescape, Listing};
 use longshore::store::multipart::{Part, UploadId};
 use longshore::store::options::Options;
-use longshore::store::report::{Answer, Cause, ETag, End, Expect, Put, VersionId};
+use longshore::store::report::{Answer, Cause, ContentRange, ETag, End, Expect, Put, VersionId};
 use longshore::store::s3::BUCKET_MAX;
 use longshore::store::time::{http_date, parse_http_date};
 use slatedb::object_store::path::Path;
@@ -34,8 +34,8 @@ use tokio::sync::oneshot;
 mod worker;
 
 use worker::{
-    parse_fixed_addr, Command, ExactResponse, ResponseHeaders, Settings, WorkerError, WorkerHandle,
-    BUFFER_SIZE,
+    parse_fixed_addr, Command, EraseFailure, ExactResponse, ResponseHeaders, Settings, WorkerError,
+    WorkerHandle, BUFFER_SIZE,
 };
 
 const STORE_NAME: &str = "longshore";
@@ -54,9 +54,16 @@ pub(crate) fn open(config: &super::S3) -> Result<Arc<dyn ObjectStore>> {
 }
 
 fn resolve_settings(config: &super::S3) -> Result<Settings> {
-    validate_bucket_and_region(&config.bucket, &config.region)?;
     let credentials = resolve_credentials()?;
-    let (host_header, dns_host, fixed_addr, port, tls, bucket_in_path) = match &config.endpoint {
+    resolve_settings_with_credentials(config, credentials)
+}
+
+fn resolve_settings_with_credentials(
+    config: &super::S3,
+    credentials: Credentials,
+) -> Result<Settings> {
+    validate_bucket_and_region(&config.bucket, &config.region)?;
+    let (host_header, dns_host, fixed_addr, port, tls) = match &config.endpoint {
         Some(endpoint) => {
             let url = reqwest::Url::parse(endpoint).context("invalid S3 endpoint")?;
             let tls = match url.scheme() {
@@ -77,28 +84,11 @@ fn resolve_settings(config: &super::S3) -> Result<Settings> {
                 format!("{raw_host}:{port}")
             };
             let dns_host = fixed_addr.is_none().then(|| raw_host.to_owned());
-            (
-                host_header,
-                dns_host,
-                fixed_addr,
-                port,
-                tls,
-                Some(config.bucket.clone()),
-            )
+            (host_header, dns_host, fixed_addr, port, tls)
         }
         None => {
-            let (host, bucket_in_path) = if config.bucket.contains('.') {
-                (
-                    format!("s3.{}.amazonaws.com", config.region),
-                    Some(config.bucket.clone()),
-                )
-            } else {
-                (
-                    format!("{}.s3.{}.amazonaws.com", config.bucket, config.region),
-                    None,
-                )
-            };
-            (host.clone(), Some(host), None, 443, true, bucket_in_path)
+            let host = format!("s3.{}.amazonaws.com", config.region);
+            (host.clone(), Some(host), None, 443, true)
         }
     };
     ensure!(
@@ -111,7 +101,7 @@ fn resolve_settings(config: &super::S3) -> Result<Settings> {
         fixed_addr,
         port,
         tls,
-        bucket_in_path,
+        bucket_in_path: config.bucket.clone(),
         region: config.region.clone(),
         credentials,
     })
@@ -276,8 +266,16 @@ impl LongshoreStore {
             })
             .await?;
         let answer = check_exact_answer(key, &response, false)?;
-        let size = answer.content_length().unwrap_or(0);
-        let meta = build_meta(location, size, &answer, &response.headers);
+        if answer.status() != 200 {
+            return Err(generic_error(format!(
+                "unexpected HTTP {} for HEAD of {key}",
+                answer.status()
+            )));
+        }
+        let size = answer.content_length().ok_or_else(|| {
+            generic_error(format!("HEAD response for {key} omitted Content-Length"))
+        })?;
+        let meta = build_meta(location, size, &answer, &response.headers)?;
         let attributes = extract_attributes(&response.headers);
         Ok((meta, attributes))
     }
@@ -298,17 +296,7 @@ impl LongshoreStore {
                 extensions: Extensions::new(),
             });
         }
-        let mut expect = Expect::default();
-        if let Some(etag) = meta.e_tag.as_deref() {
-            if let Some(parsed) = ETag::new(etag.as_bytes()) {
-                expect = expect.with_etag(Some(parsed));
-            }
-        }
-        if let Some(version) = meta.version.as_deref() {
-            if let Some(parsed) = VersionId::new(version.as_bytes()) {
-                expect = expect.with_version(Some(parsed));
-            }
-        }
+        let expect = chunk_read_expect(location.as_ref(), &meta, options.version.as_deref())?;
         let worker = Arc::clone(&self.worker);
         let key = location.as_ref().to_owned();
         let end = requested.end;
@@ -330,19 +318,15 @@ impl LongshoreStore {
                 })
                 .await?;
                 let answer = check_exact_answer(&key, &response, false)?;
-                if !matches!(answer.status(), 200 | 206) {
-                    return Err(generic_error(format!(
-                        "unexpected HTTP {} while streaming range {pos}..{next_end} of {key}",
-                        answer.status()
-                    )));
-                }
-                if response.body.is_empty() {
-                    return Err(generic_error(format!(
-                        "empty body for range {pos}..{next_end} of {key}"
-                    )));
-                }
-                let advanced = pos + response.body.len() as u64;
-                Ok(Some((response.body, advanced)))
+                let (_, span) = validate_ranged_response(
+                    &key,
+                    pos..next_end,
+                    Some(total),
+                    answer.status(),
+                    answer.content_range().map(content_range_tuple),
+                    response.body.len(),
+                )?;
+                Ok(Some((response.body, span.end)))
             }
         })
         .boxed();
@@ -460,33 +444,16 @@ impl ObjectStore for LongshoreStore {
                         })
                         .await?;
                     let answer = check_exact_answer(key, &response, false)?;
-                    let (total_size, returned_range, body) = match answer.status() {
-                        206 => {
-                            let body = response.body;
-                            let cr = answer.content_range();
-                            let total = cr
-                                .and_then(|value| value.size())
-                                .unwrap_or(r.start + body.len() as u64);
-                            let span = match cr {
-                                Some(value) => value.first()..(value.last() + 1),
-                                None => r.start..(r.start + body.len() as u64),
-                            };
-                            (total, span, body)
-                        }
-                        200 => {
-                            let body = response.body;
-                            let total = body.len() as u64;
-                            let span = range.as_range(total).map_err(generic_error)?;
-                            let sliced = body.slice(span.start as usize..span.end as usize);
-                            (total, span, sliced)
-                        }
-                        other => {
-                            return Err(generic_error(format!(
-                                "unexpected HTTP {other} for ranged GET of {key}"
-                            )));
-                        }
-                    };
-                    let meta = build_meta(location, total_size, &answer, &response.headers);
+                    let body = response.body;
+                    let (total_size, returned_range) = validate_ranged_response(
+                        key,
+                        r.clone(),
+                        None,
+                        answer.status(),
+                        answer.content_range().map(content_range_tuple),
+                        body.len(),
+                    )?;
+                    let meta = build_meta(location, total_size, &answer, &response.headers)?;
                     let attributes = extract_attributes(&response.headers);
                     return Ok(GetResult {
                         payload: GetResultPayload::Stream(
@@ -519,15 +486,28 @@ impl ObjectStore for LongshoreStore {
             return self.get_chunked(location, &options).await;
         }
         let answer = check_exact_answer(key, &response, false)?;
+        if answer.status() != 200 {
+            return Err(generic_error(format!(
+                "unexpected HTTP {} for GET of {key}",
+                answer.status()
+            )));
+        }
         if answer.verified() == Some(false) {
             return Err(generic_error(format!(
                 "CRC-64/NVME mismatch while reading {key}"
             )));
         }
         let body = response.body;
-        let size = answer.content_length().unwrap_or(body.len() as u64);
-        let range = 0..(body.len() as u64);
-        let meta = build_meta(location, size, &answer, &response.headers);
+        let size = body.len() as u64;
+        if let Some(declared) = answer.content_length() {
+            if declared != size {
+                return Err(generic_error(format!(
+                    "GET body length {size} does not match Content-Length {declared} for {key}"
+                )));
+            }
+        }
+        let range = 0..size;
+        let meta = build_meta(location, size, &answer, &response.headers)?;
         let attributes = extract_attributes(&response.headers);
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream::once(async move { Ok(body) }).boxed()),
@@ -561,40 +541,19 @@ impl ObjectStore for LongshoreStore {
                             Err(err) => results.push(Some(Err(err))),
                         }
                     }
-                    if valid.len() == 1 {
-                        let (slot, path) = valid.pop().expect("checked length 1");
-                        let key = path.as_ref().to_owned();
-                        let res = call_worker(&worker, &key, |reply| Command::Erase {
-                            key: key.clone(),
-                            reply,
-                        })
-                        .await
-                        .map(|()| path);
-                        results[slot] = Some(res);
-                    } else if valid.len() > 1 {
+                    if !valid.is_empty() {
+                        let mut seen = HashSet::with_capacity(valid.len());
                         let keys: Vec<String> = valid
                             .iter()
-                            .map(|(_, path)| path.as_ref().to_owned())
+                            .filter_map(|(_, path)| {
+                                let key = path.as_ref();
+                                seen.insert(key).then(|| key.to_owned())
+                            })
                             .collect();
                         match call_worker(&worker, "", |reply| Command::EraseMany { keys, reply })
                             .await
                         {
-                            Ok(failures) => {
-                                let mut failed: HashMap<String, String> = failures
-                                    .into_iter()
-                                    .map(|failure| (failure.key, failure.code))
-                                    .collect();
-                                for (slot, path) in valid {
-                                    let res = match failed.remove(path.as_ref()) {
-                                        Some(code) => Err(generic_error(format!(
-                                            "failed to delete {}: {code}",
-                                            path
-                                        ))),
-                                        None => Ok(path),
-                                    };
-                                    results[slot] = Some(res);
-                                }
-                            }
+                            Ok(failures) => map_erase_results(valid, failures, &mut results),
                             Err(err) => {
                                 let msg = err.to_string();
                                 for (slot, _) in valid {
@@ -641,13 +600,10 @@ impl ObjectStore for LongshoreStore {
             let page = parse_list_page(&xml)?;
             objects.extend(page.objects);
             common_prefixes.extend(page.common_prefixes);
-            if !page.is_truncated {
+            let Some(token) = page.next_token else {
                 break;
-            }
-            continuation = page.next_token;
-            if continuation.is_none() {
-                break;
-            }
+            };
+            continuation = Some(token);
         }
         Ok(ListResult {
             common_prefixes,
@@ -728,10 +684,9 @@ impl LongshoreStore {
             })
             .await?;
             let page = parse_list_page(&xml)?;
-            if page.is_truncated && page.next_token.is_some() {
-                state.continuation = page.next_token;
-            } else {
-                state.done = true;
+            match page.next_token {
+                Some(token) => state.continuation = Some(token),
+                None => state.done = true,
             }
             Ok(Some((
                 stream::iter(page.objects.into_iter().map(Ok)),
@@ -1065,24 +1020,126 @@ fn version_string(answer: &Answer, headers: &ResponseHeaders) -> Option<String> 
         .or_else(|| headers.get("x-amz-version-id").map(str::to_owned))
 }
 
+fn content_range_tuple(cr: ContentRange) -> (u64, u64, Option<u64>) {
+    (cr.first(), cr.last(), cr.size())
+}
+
+fn validate_ranged_response(
+    key: &str,
+    requested: Range<u64>,
+    expected_total: Option<u64>,
+    status: u16,
+    content_range: Option<(u64, u64, Option<u64>)>,
+    body_len: usize,
+) -> StoreResult<(u64, Range<u64>)> {
+    if status != 206 {
+        return Err(generic_error(format!(
+            "expected HTTP 206 for ranged GET {}..{} of {key}, got HTTP {status}",
+            requested.start, requested.end
+        )));
+    }
+    let (first, last, size) = content_range.ok_or_else(|| {
+        generic_error(format!(
+            "missing Content-Range header in HTTP 206 response for {key}"
+        ))
+    })?;
+    let total = size
+        .ok_or_else(|| generic_error(format!("missing total size in Content-Range for {key}")))?;
+    if let Some(expected) = expected_total {
+        if total != expected {
+            return Err(generic_error(format!(
+                "Content-Range total size {total} does not match expected {expected} for {key}"
+            )));
+        }
+    }
+    let expected_end = requested.end.min(total);
+    if requested.start >= expected_end {
+        return Err(generic_error(format!(
+            "invalid Content-Range for requested {}..{} of {key} (total {total})",
+            requested.start, requested.end
+        )));
+    }
+    let expected_last = expected_end - 1;
+    if first != requested.start || last != expected_last {
+        return Err(generic_error(format!(
+            "Content-Range {first}-{last} does not match expected {}-{expected_last} for {key}",
+            requested.start
+        )));
+    }
+    let expected_len = expected_end - requested.start;
+    if body_len as u64 != expected_len {
+        return Err(generic_error(format!(
+            "ranged GET body length {body_len} does not match expected {expected_len} for {key}"
+        )));
+    }
+    Ok((total, requested.start..expected_end))
+}
+
+fn chunk_read_expect(
+    key: &str,
+    meta: &ObjectMeta,
+    requested_version: Option<&str>,
+) -> StoreResult<Expect> {
+    let etag = meta
+        .e_tag
+        .as_deref()
+        .ok_or_else(|| generic_error(format!("HEAD response for {key} omitted ETag")))?;
+    let parsed_etag = ETag::new(etag.as_bytes())
+        .ok_or_else(|| generic_error(format!("HEAD ETag for {key} exceeds longshore limit")))?;
+    let mut expect = Expect::default().with_etag(Some(parsed_etag));
+    if let Some(version) = meta.version.as_deref().or(requested_version) {
+        let parsed = VersionId::new(version.as_bytes())
+            .ok_or_else(|| generic_error(format!("versionId for {key} exceeds longshore limit")))?;
+        expect = expect.with_version(Some(parsed));
+    }
+    Ok(expect)
+}
+
+fn map_erase_results(
+    valid: Vec<(usize, Path)>,
+    failures: Vec<EraseFailure>,
+    results: &mut [Option<StoreResult<Path>>],
+) {
+    let failed: HashMap<String, String> = failures
+        .into_iter()
+        .map(|failure| (failure.key, failure.code))
+        .collect();
+    for (slot, path) in valid {
+        let res = match failed.get(path.as_ref()) {
+            Some(code) => Err(generic_error(format!("failed to delete {path}: {code}"))),
+            None => Ok(path),
+        };
+        results[slot] = Some(res);
+    }
+}
+
+fn parse_last_modified_header(key: &str, headers: &ResponseHeaders) -> StoreResult<DateTime<Utc>> {
+    let raw = headers
+        .get("last-modified")
+        .ok_or_else(|| generic_error(format!("S3 response for {key} omitted Last-Modified")))?;
+    let secs = parse_http_date(raw.as_bytes())
+        .ok_or_else(|| generic_error(format!("invalid Last-Modified header for {key}: {raw:?}")))?;
+    DateTime::from_timestamp(secs as i64, 0).ok_or_else(|| {
+        generic_error(format!(
+            "out-of-range Last-Modified header for {key}: {raw:?}"
+        ))
+    })
+}
+
 fn build_meta(
     location: &Path,
     size: u64,
     answer: &Answer,
     headers: &ResponseHeaders,
-) -> ObjectMeta {
-    let last_modified = headers
-        .get("last-modified")
-        .and_then(|value| parse_http_date(value.as_bytes()))
-        .and_then(|secs| DateTime::from_timestamp(secs as i64, 0))
-        .unwrap_or(DateTime::UNIX_EPOCH);
-    ObjectMeta {
+) -> StoreResult<ObjectMeta> {
+    let last_modified = parse_last_modified_header(location.as_ref(), headers)?;
+    Ok(ObjectMeta {
         location: location.clone(),
         last_modified,
         size,
         e_tag: etag_string(answer, headers),
         version: version_string(answer, headers),
-    }
+    })
 }
 
 fn extract_attributes(headers: &ResponseHeaders) -> Attributes {
@@ -1147,14 +1204,13 @@ fn prefix_string(prefix: Option<&Path>) -> String {
 struct ParsedListPage {
     objects: Vec<ObjectMeta>,
     common_prefixes: Vec<Path>,
-    is_truncated: bool,
     next_token: Option<String>,
 }
 
 fn parse_list_page(xml: &[u8]) -> StoreResult<ParsedListPage> {
     let listing = Listing::parse(xml)
         .map_err(|err| generic_error(format!("invalid S3 ListObjectsV2 XML: {err:?}")))?;
-    let modified_times = extract_last_modified(xml);
+    let modified_times = extract_last_modified(xml)?;
     let mut objects = Vec::new();
     for (index, item) in listing.entries().enumerate() {
         let entry =
@@ -1165,11 +1221,9 @@ fn parse_list_page(xml: &[u8]) -> StoreResult<ParsedListPage> {
             Some(raw) => Some(decode_xml_text(raw)?),
             None => None,
         };
-        let last_modified = modified_times
-            .get(index)
-            .copied()
-            .flatten()
-            .unwrap_or(DateTime::UNIX_EPOCH);
+        let last_modified = *modified_times.get(index).ok_or_else(|| {
+            generic_error("S3 listing entry missing parsed LastModified timestamp")
+        })?;
         objects.push(ObjectMeta {
             location,
             last_modified,
@@ -1177,6 +1231,11 @@ fn parse_list_page(xml: &[u8]) -> StoreResult<ParsedListPage> {
             e_tag,
             version: None,
         });
+    }
+    if modified_times.len() != objects.len() {
+        return Err(generic_error(
+            "S3 listing LastModified count does not match entry count",
+        ));
     }
     let mut common_prefixes = Vec::new();
     for item in listing.common_prefixes() {
@@ -1188,14 +1247,23 @@ fn parse_list_page(xml: &[u8]) -> StoreResult<ParsedListPage> {
             common_prefixes.push(Path::parse(trimmed)?);
         }
     }
-    let next_token = match listing.next_token_raw() {
-        Some(raw) => Some(decode_xml_text(raw)?),
-        None => None,
+    let next_token = match (listing.is_truncated(), listing.next_token_raw()) {
+        (true, Some(raw)) => Some(decode_xml_text(raw)?),
+        (true, None) => {
+            return Err(generic_error(
+                "truncated S3 ListObjectsV2 page omitted NextContinuationToken",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(generic_error(
+                "untruncated S3 ListObjectsV2 page included NextContinuationToken",
+            ));
+        }
+        (false, None) => None,
     };
     Ok(ParsedListPage {
         objects,
         common_prefixes,
-        is_truncated: listing.is_truncated(),
         next_token,
     })
 }
@@ -1208,67 +1276,39 @@ fn decode_xml_text(raw: &[u8]) -> StoreResult<String> {
         .map_err(|err| generic_error(format!("S3 listing text is not UTF-8: {err}")))
 }
 
-fn extract_last_modified(xml: &[u8]) -> Vec<Option<DateTime<Utc>>> {
+fn extract_last_modified(xml: &[u8]) -> StoreResult<Vec<DateTime<Utc>>> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(start) = find_bytes(rest, b"<Contents>") {
         let after = &rest[start + b"<Contents>".len()..];
         let Some(end) = find_bytes(after, b"</Contents>") else {
-            break;
+            return Err(generic_error("unterminated <Contents> in S3 listing"));
         };
         let block = &after[..end];
-        let parsed = find_bytes(block, b"<LastModified>").and_then(|lm_start| {
-            let value_start = &block[lm_start + b"<LastModified>".len()..];
-            let lm_end = find_bytes(value_start, b"</LastModified>")?;
-            let text = std::str::from_utf8(&value_start[..lm_end]).ok()?;
-            parse_iso8601_utc(text)
-        });
-        out.push(parsed);
+        let lm_start = find_bytes(block, b"<LastModified>")
+            .ok_or_else(|| generic_error("S3 listing entry omitted <LastModified>"))?;
+        let value_start = &block[lm_start + b"<LastModified>".len()..];
+        let lm_end = find_bytes(value_start, b"</LastModified>")
+            .ok_or_else(|| generic_error("unterminated <LastModified> in S3 listing"))?;
+        let text = std::str::from_utf8(&value_start[..lm_end]).map_err(|err| {
+            generic_error(format!("S3 listing <LastModified> is not UTF-8: {err}"))
+        })?;
+        let trimmed = text.trim();
+        let timestamp = DateTime::parse_from_rfc3339(trimmed)
+            .map_err(|err| {
+                generic_error(format!(
+                    "invalid S3 listing <LastModified> {trimmed:?}: {err}"
+                ))
+            })?
+            .to_utc();
+        out.push(timestamp);
         rest = &after[end + b"</Contents>".len()..];
     }
-    out
+    Ok(out)
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-/// Parse an S3 XML `LastModified` timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`).
-fn parse_iso8601_utc(text: &str) -> Option<DateTime<Utc>> {
-    let trimmed = text.trim().strip_suffix('Z')?;
-    let (main, frac) = match trimmed.split_once('.') {
-        Some((main, frac)) => (main, Some(frac)),
-        None => (trimmed, None),
-    };
-    let bytes = main.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-    let amz = [
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[5], bytes[6], bytes[8], bytes[9], b'T',
-        bytes[11], bytes[12], bytes[14], bytes[15], bytes[17], bytes[18], b'Z',
-    ];
-    let secs = longshore::store::time::parse_amz_date(&amz)?;
-    let nanos = match frac {
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            let mut scaled = 0u32;
-            let mut weight = 100_000_000u32;
-            for b in digits.bytes().take(9) {
-                scaled += u32::from(b - b'0') * weight;
-                weight /= 10;
-            }
-            scaled
-        }
-        None => 0,
-        Some(_) => return None,
-    };
-    DateTime::from_timestamp(secs as i64, nanos)
 }
 
 #[cfg(test)]
@@ -1309,7 +1349,6 @@ mod tests {
               </CommonPrefixes>\
             </ListBucketResult>";
         let page = parse_list_page(xml).unwrap();
-        assert!(page.is_truncated);
         assert_eq!(page.next_token.as_deref(), Some("tok&1"));
         assert_eq!(page.objects.len(), 1);
         assert_eq!(page.objects[0].location.as_ref(), "dir/a&b.txt");
@@ -1323,7 +1362,149 @@ mod tests {
     }
 
     #[test]
+    fn parse_list_page_rejects_inconsistent_truncation_and_bad_timestamps() {
+        for xml in [
+            b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>".as_slice(),
+            b"<ListBucketResult><IsTruncated>true</IsTruncated>\
+              <NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+              <NextContinuationToken>tok</NextContinuationToken></ListBucketResult>",
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+              <Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>",
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+              <Contents><Key>a</Key><LastModified>not-a-date</LastModified><Size>1</Size>\
+              </Contents></ListBucketResult>",
+        ] {
+            assert!(parse_list_page(xml).is_err(), "{xml:?}");
+        }
+        let with_offset = b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+            <Contents><Key>a</Key><LastModified>2026-12-03T17:30:45+02:00</LastModified>\
+            <Size>1</Size></Contents></ListBucketResult>";
+        let page = parse_list_page(with_offset).unwrap();
+        assert_eq!(page.next_token, None);
+        assert_eq!(
+            page.objects[0].last_modified,
+            DateTime::from_timestamp(1_796_311_845, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_ranged_response_checks_status_bounds_and_body_length() {
+        assert_eq!(
+            validate_ranged_response(
+                "k",
+                4064..4096,
+                Some(4096),
+                206,
+                Some((4064, 4095, Some(4096))),
+                32
+            )
+            .unwrap(),
+            (4096, 4064..4096)
+        );
+        assert_eq!(
+            validate_ranged_response(
+                "k",
+                4000..5000,
+                None,
+                206,
+                Some((4000, 4095, Some(4096))),
+                96
+            )
+            .unwrap(),
+            (4096, 4000..4096)
+        );
+        for case in [
+            validate_ranged_response("k", 4064..4096, Some(4096), 200, None, 4096),
+            validate_ranged_response("k", 4000..5000, None, 200, None, 4096),
+            validate_ranged_response("k", 0..32, Some(64), 206, None, 32),
+            validate_ranged_response("k", 0..32, Some(64), 206, Some((0, 31, None)), 32),
+            validate_ranged_response("k", 0..32, Some(64), 206, Some((0, 31, Some(128))), 32),
+            validate_ranged_response("k", 10..32, Some(64), 206, Some((0, 31, Some(64))), 22),
+            validate_ranged_response("k", 0..32, Some(64), 206, Some((0, 30, Some(64))), 32),
+            validate_ranged_response("k", 0..32, Some(64), 206, Some((0, 31, Some(64))), 31),
+        ] {
+            assert!(case.is_err());
+        }
+    }
+
+    #[test]
+    fn chunk_read_expect_requires_encodable_etag_and_version() {
+        let base = ObjectMeta {
+            location: Path::from("k"),
+            last_modified: DateTime::from_timestamp(1_796_311_845, 0).unwrap(),
+            size: 16,
+            e_tag: Some("\"abc\"".into()),
+            version: Some("v1".into()),
+        };
+        assert!(chunk_read_expect("k", &base, None).is_ok());
+
+        let missing_etag = ObjectMeta {
+            e_tag: None,
+            ..base.clone()
+        };
+        assert!(chunk_read_expect("k", &missing_etag, None).is_err());
+
+        let long_etag = ObjectMeta {
+            e_tag: Some("a".repeat(2048)),
+            ..base.clone()
+        };
+        assert!(chunk_read_expect("k", &long_etag, None).is_err());
+
+        let long_version = ObjectMeta {
+            version: Some("v".repeat(2048)),
+            ..base
+        };
+        assert!(chunk_read_expect("k", &long_version, None).is_err());
+    }
+
+    #[test]
+    fn parse_last_modified_header_rejects_missing_or_invalid_values() {
+        let valid = ResponseHeaders {
+            pairs: vec![(
+                "last-modified".into(),
+                "Thu, 03 Dec 2026 15:30:45 GMT".into(),
+            )],
+        };
+        assert_eq!(
+            parse_last_modified_header("k", &valid).unwrap(),
+            DateTime::from_timestamp(1_796_311_845, 0).unwrap()
+        );
+        assert!(parse_last_modified_header("k", &ResponseHeaders::default()).is_err());
+        let invalid = ResponseHeaders {
+            pairs: vec![("last-modified".into(), "not-a-date".into())],
+        };
+        assert!(parse_last_modified_header("k", &invalid).is_err());
+    }
+
+    #[test]
+    fn map_erase_results_reports_failure_for_every_duplicate_slot() {
+        let valid = vec![
+            (0, Path::from("protected")),
+            (1, Path::from("other")),
+            (2, Path::from("protected")),
+        ];
+        let failures = vec![EraseFailure {
+            key: "protected".into(),
+            code: "AccessDenied".into(),
+        }];
+        let mut results = vec![None, None, None];
+        map_erase_results(valid, failures, &mut results);
+        assert!(results[0].as_ref().unwrap().is_err());
+        assert_eq!(
+            results[1].as_ref().unwrap().as_ref().unwrap(),
+            &Path::from("other")
+        );
+        assert!(results[2].as_ref().unwrap().is_err());
+    }
+
+    #[test]
     fn endpoint_settings_handle_aws_custom_and_ipv6() {
+        let creds = Credentials::new(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
+        .unwrap();
         let aws = super::super::S3 {
             bucket: "my-bucket".into(),
             region: "us-west-2".into(),
@@ -1331,7 +1512,13 @@ mod tests {
             prefix: "p".into(),
             allow_http: false,
         };
-        validate_bucket_and_region(&aws.bucket, &aws.region).unwrap();
+        let aws_settings = resolve_settings_with_credentials(&aws, creds).unwrap();
+        assert_eq!(aws_settings.host_header, "s3.us-west-2.amazonaws.com");
+        assert_eq!(
+            aws_settings.dns_host.as_deref(),
+            Some("s3.us-west-2.amazonaws.com")
+        );
+        assert_eq!(aws_settings.bucket_in_path, "my-bucket");
 
         let dotted = super::super::S3 {
             bucket: "my.dotted.bucket".into(),
@@ -1340,7 +1527,9 @@ mod tests {
             prefix: "p".into(),
             allow_http: false,
         };
-        validate_bucket_and_region(&dotted.bucket, &dotted.region).unwrap();
+        let dotted_settings = resolve_settings_with_credentials(&dotted, creds).unwrap();
+        assert_eq!(dotted_settings.host_header, "s3.us-west-2.amazonaws.com");
+        assert_eq!(dotted_settings.bucket_in_path, "my.dotted.bucket");
 
         assert!(validate_bucket_and_region("AB", "us-east-1").is_err());
         assert!(validate_bucket_and_region("UpperCase", "us-east-1").is_err());

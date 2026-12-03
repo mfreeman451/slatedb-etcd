@@ -71,7 +71,7 @@ pub(super) struct Settings {
     pub fixed_addr: Option<SocketAddr>,
     pub port: u16,
     pub tls: bool,
-    pub bucket_in_path: Option<String>,
+    pub bucket_in_path: String,
     pub region: String,
     pub credentials: Credentials,
 }
@@ -162,10 +162,6 @@ pub(super) enum Command {
         max_keys: u16,
         reply: oneshot::Sender<Result<Bytes, WorkerError>>,
     },
-    Erase {
-        key: String,
-        reply: oneshot::Sender<Result<(), WorkerError>>,
-    },
     EraseMany {
         keys: Vec<String>,
         reply: oneshot::Sender<Result<Vec<EraseFailure>, WorkerError>>,
@@ -212,7 +208,6 @@ impl Command {
             | Self::MultipartComplete { .. } => 1,
             Self::EraseMany { .. } => 2,
             Self::Head { .. }
-            | Self::Erase { .. }
             | Self::Copy { .. }
             | Self::MultipartBegin { .. }
             | Self::MultipartAbort { .. } => 0,
@@ -225,7 +220,6 @@ impl Command {
             Self::Head { reply, .. } => reply.is_closed(),
             Self::Get { reply, .. } => reply.is_closed(),
             Self::List { reply, .. } => reply.is_closed(),
-            Self::Erase { reply, .. } => reply.is_closed(),
             Self::EraseMany { reply, .. } => reply.is_closed(),
             Self::Copy { reply, .. } => reply.is_closed(),
             Self::MultipartBegin { reply, .. } => reply.is_closed(),
@@ -247,9 +241,6 @@ impl Command {
                 let _ = reply.send(Err(error));
             }
             Self::List { reply, .. } => {
-                let _ = reply.send(Err(error));
-            }
-            Self::Erase { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Self::EraseMany { reply, .. } => {
@@ -398,10 +389,6 @@ fn build_s3(settings: &Settings, nameservers: Vec<SocketAddr>, limits: Limits) -
                 .dns_host
                 .clone()
                 .context("missing DNS host for unresolved endpoint")?;
-            let family = match nameservers.first().map(SocketAddr::ip) {
-                Some(IpAddr::V6(_)) => Family::V6,
-                _ => Family::V4,
-            };
             let resolver = Resolver::new(
                 DnsConfig::new(
                     nameservers,
@@ -411,7 +398,7 @@ fn build_s3(settings: &Settings, nameservers: Vec<SocketAddr>, limits: Limits) -
                     limits.small(CONNECTIONS + 2),
                     DNS_TOKEN_BASE,
                 )
-                .with_family(family)
+                .with_family(Family::PreferV4)
                 .with_refresh_ns(30 * SEC)
                 .with_timeout_ns(2 * SEC),
             )
@@ -438,7 +425,7 @@ fn build_s3(settings: &Settings, nameservers: Vec<SocketAddr>, limits: Limits) -
         http,
         endpoint,
     )
-    .with_bucket_in_path(settings.bucket_in_path.clone())
+    .with_bucket_in_path(Some(settings.bucket_in_path.clone()))
     .with_port(settings.port)
     .with_requests_max(REQUESTS_MAX)
     .with_attempts_max(ATTEMPTS_MAX)
@@ -499,9 +486,6 @@ enum InFlightKind {
     List {
         buf: BufId,
         reply: oneshot::Sender<Result<Bytes, WorkerError>>,
-    },
-    Erase {
-        reply: oneshot::Sender<Result<(), WorkerError>>,
     },
     EraseMany {
         response_buf: BufId,
@@ -672,10 +656,6 @@ impl Driver {
     ) -> std::result::Result<(), Vec<BufId>> {
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
-        let limit = Limit::new(
-            ATTEMPTS_MAX,
-            Some(io.now_ns().saturating_add(OPERATION_DEADLINE_NS)),
-        );
         match cmd {
             Command::Put {
                 key,
@@ -701,7 +681,7 @@ impl Driver {
                     body.len() as u32,
                     &put,
                     &headers,
-                    limit,
+                    exact_limit(io),
                 ) {
                     let _ = reply.send(Err(WorkerError::Submit(err)));
                     return Err(bufs);
@@ -720,7 +700,10 @@ impl Driver {
                 headers,
                 reply,
             } => {
-                if let Err(err) = self.s3.head_with(io, token, &key, &expect, &headers, limit) {
+                if let Err(err) =
+                    self.s3
+                        .head_with(io, token, &key, &expect, &headers, exact_limit(io))
+                {
                     let _ = reply.send(Err(WorkerError::Submit(err)));
                     return Err(bufs);
                 }
@@ -740,10 +723,16 @@ impl Driver {
                 reply,
             } => {
                 let buf = bufs[0];
-                if let Err(err) = self
-                    .s3
-                    .get_with(io, token, &key, range, &expect, buf, &headers, limit)
-                {
+                if let Err(err) = self.s3.get_with(
+                    io,
+                    token,
+                    &key,
+                    range,
+                    &expect,
+                    buf,
+                    &headers,
+                    exact_limit(io),
+                ) {
                     let _ = reply.send(Err(WorkerError::Submit(err)));
                     return Err(bufs);
                 }
@@ -793,19 +782,6 @@ impl Driver {
                     InFlight {
                         bufs,
                         kind: InFlightKind::List { buf, reply },
-                    },
-                );
-            }
-            Command::Erase { key, reply } => {
-                if let Err(err) = self.s3.erase(io, token, &key) {
-                    let _ = reply.send(Err(WorkerError::Submit(err)));
-                    return Err(bufs);
-                }
-                self.in_flight.insert(
-                    token,
-                    InFlight {
-                        bufs,
-                        kind: InFlightKind::Erase { reply },
                     },
                 );
             }
@@ -1029,16 +1005,6 @@ impl Driver {
                 };
                 let _ = reply.send(result);
             }
-            InFlightKind::Erase { reply } => {
-                let result = match outcome {
-                    Outcome::Erased | Outcome::NotFound => Ok(()),
-                    Outcome::Fatal(fatal) => Err(fatal_error(fatal, said)),
-                    other => Err(WorkerError::Malformed(format!(
-                        "unexpected S3 DELETE outcome: {other:?}"
-                    ))),
-                };
-                let _ = reply.send(result);
-            }
             InFlightKind::EraseMany {
                 response_buf,
                 reply,
@@ -1136,9 +1102,6 @@ impl Driver {
                 InFlightKind::List { reply, .. } => {
                     let _ = reply.send(Err(WorkerError::Closed));
                 }
-                InFlightKind::Erase { reply } => {
-                    let _ = reply.send(Err(WorkerError::Closed));
-                }
                 InFlightKind::EraseMany { reply, .. } => {
                     let _ = reply.send(Err(WorkerError::Closed));
                 }
@@ -1160,6 +1123,13 @@ impl Driver {
             }
         }
     }
+}
+
+fn exact_limit(io: &impl Io) -> Limit {
+    Limit::new(
+        ATTEMPTS_MAX,
+        Some(io.now_ns().saturating_add(OPERATION_DEADLINE_NS)),
+    )
 }
 
 fn fatal_error(fatal: Fatal, said: Said) -> WorkerError {

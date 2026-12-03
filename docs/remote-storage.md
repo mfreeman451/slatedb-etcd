@@ -12,7 +12,8 @@ Use `--s3-endpoint https://ENDPOINT` for a compatible service. The bucket must a
 The endpoint cannot contain credentials, a path, a query, or a fragment.
 `--s3-allow-http` permits plaintext only for an isolated test service.
 
-`--s3-prefix` defaults to `slatedb-etcd`. The effective cluster prefix is:
+`--s3-prefix` defaults to `slatedb-etcd` and must be at most 256 bytes. This bound keeps cluster
+and SlateDB keys within `longshore`'s 511-byte encoded key limit. The effective cluster prefix is:
 
 ```text
 <prefix>/<sha256(cluster-id)>/
@@ -50,8 +51,10 @@ Secret values have no command-line flags and do not appear in the binding file.
 Grant access to the cluster prefix as the [shared state guide](shared-state-guide.md) states.
 Conditional object creation and update must work correctly.
 
-Each HTTP request uses a ten-second timeout. The adapter makes up to three attempts within a
-fifteen-second retry window. SlateDB adds three operation retries.
+Each HTTP request uses a ten-second timeout, and the adapter makes up to three attempts. Exact
+PUT, HEAD, and GET operations also cap retries at a fifteen-second deadline after dispatch from
+the worker queue. List, delete, copy, and multipart operations use only the attempt limit and
+per-request timeout. SlateDB adds three operation retries.
 These are per-operation bounds, not an end-to-end outage deadline.
 SlateDB can continue to retry an SST upload. Compaction and administration can wait for storage.
 Backpressure can eventually stop writes during a long outage. This is not an availability promise

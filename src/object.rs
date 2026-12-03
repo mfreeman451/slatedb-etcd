@@ -43,7 +43,7 @@ pub struct Args {
     #[arg(long)]
     pub s3_bucket: Option<String>,
     /// S3 region. Credentials use AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optional
-    /// AWS_SESSION_TOKEN.
+    /// AWS_SESSION_TOKEN. This adapter does not read web-identity, container-identity, or IMDS.
     #[arg(long, default_value = "us-east-1")]
     pub s3_region: String,
     /// S3 service endpoint. Omit this option for AWS S3.
@@ -77,6 +77,10 @@ impl Args {
     }
 }
 
+/// Maximum S3 prefix length in bytes. Cluster and SlateDB keys under `<prefix>/<sha256>/` then
+/// fit within `longshore`'s 511-byte encoded key limit and list query limits.
+const MAX_S3_PREFIX_BYTES: usize = 256;
+
 impl S3 {
     pub fn validate(&mut self) -> Result<()> {
         ensure!(
@@ -106,6 +110,10 @@ impl S3 {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_/.".contains(&c)),
             "invalid S3 prefix"
+        );
+        ensure!(
+            self.prefix.len() <= MAX_S3_PREFIX_BYTES,
+            "S3 prefix must be at most {MAX_S3_PREFIX_BYTES} bytes"
         );
         if let Some(endpoint) = &mut self.endpoint {
             let url = reqwest::Url::parse(endpoint).context("invalid S3 endpoint")?;
@@ -138,7 +146,9 @@ impl S3 {
     }
 
     pub fn store(&self) -> Result<Arc<dyn ObjectStore>> {
-        longshore::open(self)
+        let mut config = self.clone();
+        config.validate()?;
+        longshore::open(&config)
     }
 }
 
@@ -522,6 +532,26 @@ mod tests {
             let mut config = s3();
             config.prefix = prefix.into();
             assert!(config.validate().is_err());
+        }
+        let mut max_prefix = s3();
+        max_prefix.prefix = "a".repeat(MAX_S3_PREFIX_BYTES);
+        assert!(max_prefix.validate().is_ok());
+        for len in [MAX_S3_PREFIX_BYTES + 1, 450] {
+            let mut too_long = s3();
+            too_long.prefix = "a".repeat(len);
+            assert!(too_long.validate().is_err());
+            assert!(too_long.store().is_err());
+        }
+        for endpoint in [
+            "https://gateway.example/team-a",
+            "https://user:secret@gateway.example",
+            "https://gateway.example?token=secret",
+            "https://gateway.example#fragment",
+        ] {
+            let mut config = s3();
+            config.allow_http = false;
+            config.endpoint = Some(endpoint.into());
+            assert!(config.store().is_err());
         }
     }
 }
