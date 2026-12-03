@@ -40,14 +40,18 @@ Replace that member from the surviving quorum. Do not treat its S3 prefix as a c
 
 ## Credentials and retries
 
-Credentials come from AWS access-key, session-token, web-identity, container-identity, or instance
-metadata providers. Shared AWS profile files are not read by this adapter.
+The S3 adapter uses `longshore` over `io_uring` on Linux (falling back to `PosixIo` `epoll` if the
+kernel or memory-lock limit refuses `io_uring`) and `PosixIo` `kqueue` on macOS.
+
+Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional
+`AWS_SESSION_TOKEN`. Shared AWS profile files, web-identity, container-identity, and instance
+metadata providers are not read by this adapter.
 Secret values have no command-line flags and do not appear in the binding file.
 Grant access to the cluster prefix as the [shared state guide](shared-state-guide.md) states.
 Conditional object creation and update must work correctly.
 
-The HTTP client uses a three-second connection timeout and a ten-second request timeout.
-It permits two retries within a fifteen-second retry window. SlateDB adds three operation retries.
+Each HTTP request uses a ten-second timeout. The adapter makes up to three attempts within a
+fifteen-second retry window. SlateDB adds three operation retries.
 These are per-operation bounds, not an end-to-end outage deadline.
 SlateDB can continue to retry an SST upload. Compaction and administration can wait for storage.
 Backpressure can eventually stop writes during a long outage. This is not an availability promise

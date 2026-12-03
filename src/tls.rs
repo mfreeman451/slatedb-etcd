@@ -28,13 +28,24 @@ pub struct Options {
     pub auto_tls: Option<std::num::NonZeroU32>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Transport {
     /// AutoTLS peer connections, which trust any self-signed peer.
     auto_tls: Option<ClientTlsConfig>,
     /// Mutual TLS peer connections. They reload when the certificate, key, or CA files change.
     peer_tls: Option<Arc<Watched<PeerClients>>>,
     http: reqwest::Client,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self {
+            auto_tls: None,
+            peer_tls: None,
+            http: reqwest::Client::new(),
+        }
+    }
 }
 
 #[derive(Clone)]

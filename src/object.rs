@@ -4,17 +4,16 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slatedb::object_store::aws::AmazonS3Builder;
-use slatedb::object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, RetryConfig};
+use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode};
 
 pub(crate) mod cluster_claim;
 #[cfg(test)]
 pub(crate) mod faults;
+mod longshore;
 
 use cluster_claim::Claimed;
 
@@ -43,7 +42,8 @@ pub struct Args {
     /// S3 bucket for state objects. The local Raft log remains required.
     #[arg(long)]
     pub s3_bucket: Option<String>,
-    /// S3 region. Credentials use AWS environment variables or workload identity.
+    /// S3 region. Credentials use AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optional
+    /// AWS_SESSION_TOKEN.
     #[arg(long, default_value = "us-east-1")]
     pub s3_region: String,
     /// S3 service endpoint. Omit this option for AWS S3.
@@ -138,43 +138,7 @@ impl S3 {
     }
 
     pub fn store(&self) -> Result<Arc<dyn ObjectStore>> {
-        // Read credential settings only. Endpoint and TLS policy come from validated options.
-        let mut builder = AmazonS3Builder::new();
-        for name in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
-            "AWS_ROLE_ARN",
-            "AWS_ROLE_SESSION_NAME",
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-        ] {
-            if let Ok(value) = std::env::var(name) {
-                builder = builder.with_config(name.to_ascii_lowercase().parse()?, value);
-            }
-        }
-        if let Some(endpoint) = &self.endpoint {
-            builder = builder.with_endpoint(endpoint);
-        }
-        Ok(Arc::new(
-            builder
-                .with_bucket_name(&self.bucket)
-                .with_region(&self.region)
-                .with_client_options(
-                    ClientOptions::new()
-                        .with_allow_http(self.allow_http)
-                        .with_connect_timeout(Duration::from_secs(3))
-                        .with_timeout(Duration::from_secs(10)),
-                )
-                .with_retry(RetryConfig {
-                    max_retries: 2,
-                    retry_timeout: Duration::from_secs(15),
-                    ..Default::default()
-                })
-                .build()?,
-        ))
+        longshore::open(self)
     }
 }
 
