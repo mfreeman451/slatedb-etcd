@@ -534,13 +534,19 @@ mod tests {
             assert!(config.validate().is_err());
         }
         let mut max_prefix = s3();
-        max_prefix.prefix = "a".repeat(MAX_S3_PREFIX_BYTES);
+        max_prefix.prefix = "a".repeat(256);
         assert!(max_prefix.validate().is_ok());
-        for len in [MAX_S3_PREFIX_BYTES + 1, 450] {
+        for len in [257, 450] {
             let mut too_long = s3();
             too_long.prefix = "a".repeat(len);
-            assert!(too_long.validate().is_err());
-            assert!(too_long.store().is_err());
+            assert_eq!(
+                too_long.validate().unwrap_err().to_string(),
+                "S3 prefix must be at most 256 bytes"
+            );
+            assert_eq!(
+                too_long.store().unwrap_err().to_string(),
+                "S3 prefix must be at most 256 bytes"
+            );
         }
         for endpoint in [
             "https://gateway.example/team-a",
@@ -551,7 +557,10 @@ mod tests {
             let mut config = s3();
             config.allow_http = false;
             config.endpoint = Some(endpoint.into());
-            assert!(config.store().is_err());
+            assert_eq!(
+                config.store().unwrap_err().to_string(),
+                "S3 endpoint must be an origin URL; HTTP requires --s3-allow-http"
+            );
         }
     }
 }

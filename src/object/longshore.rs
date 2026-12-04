@@ -245,7 +245,11 @@ impl LongshoreStore {
                         reply,
                     })
                     .await;
-                Err(map_put_worker_error(key, &opts.mode, err))
+                Err(map_conditional_worker_error(
+                    key,
+                    matches!(opts.mode, PutMode::Create),
+                    err,
+                ))
             }
         }
     }
@@ -634,14 +638,11 @@ impl ObjectStore for LongshoreStore {
                 path: from_key,
                 source: "source object not found".into(),
             }),
-            Err(WorkerError::Status {
-                status: 412 | 409,
-                code,
-            }) if matches!(options.mode, CopyMode::Create) => Err(Error::AlreadyExists {
-                path: to_key,
-                source: format!("destination object already exists ({code:?})").into(),
-            }),
-            Err(err) => Err(map_worker_error(&to_key, err)),
+            Err(err) => Err(map_conditional_worker_error(
+                &to_key,
+                matches!(options.mode, CopyMode::Create),
+                err,
+            )),
         }
     }
 }
@@ -827,10 +828,7 @@ fn map_worker_error(path: &str, error: WorkerError) -> Error {
             path: path.to_owned(),
             source: format!("HTTP 304 ({code:?})").into(),
         },
-        WorkerError::Status {
-            status: 412 | 409,
-            code,
-        } => Error::Precondition {
+        WorkerError::Status { status: 412, code } => Error::Precondition {
             path: path.to_owned(),
             source: format!("precondition failed ({code:?})").into(),
         },
@@ -838,14 +836,9 @@ fn map_worker_error(path: &str, error: WorkerError) -> Error {
     }
 }
 
-fn map_put_worker_error(path: &str, mode: &PutMode, error: WorkerError) -> Error {
-    match (mode, &error) {
-        (
-            PutMode::Create,
-            WorkerError::Status {
-                status: 412 | 409, ..
-            },
-        ) => Error::AlreadyExists {
+fn map_conditional_worker_error(path: &str, is_create: bool, error: WorkerError) -> Error {
+    match (is_create, &error) {
+        (true, WorkerError::Status { status: 412, .. }) => Error::AlreadyExists {
             path: path.to_owned(),
             source: Box::new(error),
         },
@@ -861,6 +854,43 @@ fn is_body_too_large(report: &longshore::store::report::Report) -> bool {
     )
 }
 
+fn map_exact_status(path: &str, status: u16, is_create: bool) -> Error {
+    match status {
+        304 => Error::NotModified {
+            path: path.to_owned(),
+            source: "HTTP 304 Not Modified".into(),
+        },
+        404 => Error::NotFound {
+            path: path.to_owned(),
+            source: "HTTP 404 Not Found".into(),
+        },
+        401 => Error::Unauthenticated {
+            path: path.to_owned(),
+            source: "HTTP 401 Unauthorized".into(),
+        },
+        403 => Error::PermissionDenied {
+            path: path.to_owned(),
+            source: "HTTP 403 Forbidden".into(),
+        },
+        412 => {
+            let source: Box<dyn std::error::Error + Send + Sync> =
+                "HTTP 412 precondition failed".into();
+            if is_create {
+                Error::AlreadyExists {
+                    path: path.to_owned(),
+                    source,
+                }
+            } else {
+                Error::Precondition {
+                    path: path.to_owned(),
+                    source,
+                }
+            }
+        }
+        status => generic_error(format!("S3 store returned HTTP {status} for {path}")),
+    }
+}
+
 fn check_exact_answer(
     path: &str,
     response: &ExactResponse,
@@ -869,40 +899,7 @@ fn check_exact_answer(
     match response.report.end() {
         End::Answered(answer) => match answer.status() {
             200..=299 => Ok(answer),
-            304 => Err(Error::NotModified {
-                path: path.to_owned(),
-                source: "HTTP 304 Not Modified".into(),
-            }),
-            404 => Err(Error::NotFound {
-                path: path.to_owned(),
-                source: "HTTP 404 Not Found".into(),
-            }),
-            401 => Err(Error::Unauthenticated {
-                path: path.to_owned(),
-                source: "HTTP 401 Unauthorized".into(),
-            }),
-            403 => Err(Error::PermissionDenied {
-                path: path.to_owned(),
-                source: "HTTP 403 Forbidden".into(),
-            }),
-            412 | 409 => {
-                let source: Box<dyn std::error::Error + Send + Sync> =
-                    format!("HTTP {} precondition failed", answer.status()).into();
-                if is_create {
-                    Err(Error::AlreadyExists {
-                        path: path.to_owned(),
-                        source,
-                    })
-                } else {
-                    Err(Error::Precondition {
-                        path: path.to_owned(),
-                        source,
-                    })
-                }
-            }
-            status => Err(generic_error(format!(
-                "S3 store returned HTTP {status} for {path}"
-            ))),
+            status => Err(map_exact_status(path, status, is_create)),
         },
         End::NotSent(cause) => Err(generic_error(format!(
             "S3 request for {path} was not sent: {cause:?}"
@@ -1496,6 +1493,50 @@ mod tests {
             &Path::from("other")
         );
         assert!(results[2].as_ref().unwrap().is_err());
+    }
+
+    #[test]
+    fn http_409_stays_retryable_generic_while_412_maps_to_condition_errors() {
+        let conflict = || WorkerError::Status {
+            status: 409,
+            code: Some("ConditionalRequestConflict".into()),
+        };
+        let precondition = || WorkerError::Status {
+            status: 412,
+            code: Some("PreconditionFailed".into()),
+        };
+
+        for err in [
+            map_worker_error("k", conflict()),
+            map_conditional_worker_error("k", true, conflict()),
+            map_conditional_worker_error("k", false, conflict()),
+            map_exact_status("k", 409, true),
+            map_exact_status("k", 409, false),
+        ] {
+            assert!(matches!(err, Error::Generic { .. }), "{err:?}");
+            assert!(err.to_string().contains("409"), "{err}");
+        }
+
+        assert!(matches!(
+            map_worker_error("k", precondition()),
+            Error::Precondition { .. }
+        ));
+        assert!(matches!(
+            map_conditional_worker_error("k", true, precondition()),
+            Error::AlreadyExists { .. }
+        ));
+        assert!(matches!(
+            map_conditional_worker_error("k", false, precondition()),
+            Error::Precondition { .. }
+        ));
+        assert!(matches!(
+            map_exact_status("k", 412, true),
+            Error::AlreadyExists { .. }
+        ));
+        assert!(matches!(
+            map_exact_status("k", 412, false),
+            Error::Precondition { .. }
+        ));
     }
 
     #[test]

@@ -573,9 +573,14 @@ fn run_loop<IO: Io>(
 
     let mut completions = Completions::new(64);
     loop {
-        driver.drain_commands(&rx);
-        driver.dispatch_pending(&mut io);
         driver.collect_done(&mut io);
+        driver.drain_commands(&rx);
+        loop {
+            driver.dispatch_pending(&mut io);
+            if !driver.collect_done(&mut io) {
+                break;
+            }
+        }
         if driver.closed && driver.pending.is_empty() && driver.in_flight.is_empty() {
             break;
         }
@@ -933,8 +938,10 @@ impl Driver {
         Ok(())
     }
 
-    fn collect_done<IO: Io>(&mut self, io: &mut IO) {
+    fn collect_done<IO: Io>(&mut self, io: &mut IO) -> bool {
+        let mut collected = false;
         while let Some(done) = self.s3.poll() {
+            collected = true;
             let said = self.s3.said();
             let headers = capture_headers(self.s3.said_head());
             let Some(flight) = self.in_flight.remove(&done.token()) else {
@@ -943,6 +950,7 @@ impl Driver {
             self.finish_flight(io, flight.kind, done.outcome(), said, headers);
             self.free_bufs.extend(flight.bufs);
         }
+        collected
     }
 
     fn finish_flight<IO: Io>(
