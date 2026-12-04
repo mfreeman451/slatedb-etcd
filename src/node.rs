@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lease::{LeaseCommand, LeaseReply};
+pub use crate::peer::tcp::TcpAck;
 use crate::proto::etcdserverpb::{CompactionRequest, RequestOp, ResponseHeader};
 use crate::state::StateMachine;
 use crate::storage::{PreparedCheckpoint, RaftStorage};
@@ -67,6 +68,11 @@ mod dst;
 mod tests;
 
 pub type Response = oneshot::Sender<Result<Value, ApiError>>;
+
+enum StepReply {
+    Oneshot(Response),
+    Tcp(TcpAck),
+}
 pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
 /// etcd's default `--max-request-bytes`: the largest proposal of a client write.
 pub(crate) const MAX_REQUEST_BYTES: usize = 1536 * 1024;
@@ -102,6 +108,7 @@ pub enum Event {
     },
     Step(Message, Response),
     PeerFrame(Message, usize, Response),
+    PeerTcpFrame(Message, usize, TcpAck),
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
     /// The member facts that the HTTP `/health` and `/readyz` checks read.
@@ -779,7 +786,10 @@ impl Node {
                     let Some(event) = event else { return Ok(()); };
                     let peer = matches!(
                         event,
-                        Event::PeerFrame(..) | Event::Step(..) | Event::NetworkResult { .. }
+                        Event::PeerFrame(..)
+                        | Event::PeerTcpFrame(..)
+                        | Event::Step(..)
+                        | Event::NetworkResult { .. }
                     );
                     self.handle(event, &mut step_responses).await?;
                     // Let ready tasks add proposals before starting the next durable log write.
@@ -851,6 +861,78 @@ impl Node {
             .admits_message(self.raw.raft.raft_log.unstable_entries(), message)
     }
 
+    fn step_incoming(
+        &mut self,
+        message: Message,
+        step_responses: &mut Vec<Response>,
+        reply: StepReply,
+    ) -> Result<()> {
+        // A leadership transfer can come before the tick after a membership change.
+        self.check_replica()?;
+        if self.options.join
+            && self.state.applied == 0
+            && self.raw.store().snapshot_index() == 0
+            && message.get_msg_type() == MessageType::MsgAppend
+        {
+            self.send(vec![Message {
+                msg_type: MessageType::MsgAppendResponse as i32,
+                to: message.from,
+                from: self.options.id,
+                term: message.term,
+                index: message.index,
+                reject: true,
+                reject_hint: 0,
+                // The log of the leader can start at index 1. Raft then sends no snapshot
+                // unless the new member asks for one.
+                request_snapshot: message.commit,
+                ..Default::default()
+            }]);
+            match reply {
+                StepReply::Oneshot(response) => {
+                    let _ = response.send(Ok(json!({"accepted": false})));
+                }
+                StepReply::Tcp(ack) => ack.accept(),
+            }
+            return Ok(());
+        }
+        if message.to != self.options.id
+            || message.from == self.options.id
+            || !self.options.peers.contains_key(&message.from)
+            || self.blocked.contains(&message.from)
+            || !self.admits_peer(&message)
+            || self.log.peer_waiters() + step_responses.len() >= 256
+        {
+            match reply {
+                StepReply::Oneshot(response) => {
+                    let _ = response.send(Err(self.error("peer message rejected")));
+                }
+                StepReply::Tcp(ack) => ack.reject(),
+            }
+            return Ok(());
+        }
+        let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
+        match self.step_peer(message) {
+            Ok(()) if snapshot => match reply {
+                StepReply::Oneshot(response) => step_responses.push(response),
+                StepReply::Tcp(ack) => ack.reject(),
+            },
+            Ok(()) => match reply {
+                // HTTP receipt is not a Raft vote or append acknowledgement.
+                StepReply::Oneshot(response) => {
+                    let _ = response.send(Ok(json!({"accepted": true})));
+                }
+                StepReply::Tcp(ack) => ack.accept(),
+            },
+            Err(error) => match reply {
+                StepReply::Oneshot(response) => {
+                    let _ = response.send(Err(self.error(&error.to_string())));
+                }
+                StepReply::Tcp(ack) => ack.reject(),
+            },
+        }
+        Ok(())
+    }
+
     async fn handle(&mut self, event: Event, step_responses: &mut Vec<Response>) -> Result<()> {
         let event = if let Event::PeerFrame(message, bytes, tx) = event {
             self.links.received(message.from, bytes);
@@ -877,6 +959,10 @@ impl Node {
         match event {
             Event::PeerFrame(..) | Event::Authenticated(..) => {
                 anyhow::bail!("nested authentication context")
+            }
+            Event::PeerTcpFrame(message, bytes, ack) => {
+                self.links.received(message.from, bytes);
+                self.step_incoming(message, step_responses, StepReply::Tcp(ack))?;
             }
             Event::Auth(auth, response) => self.propose(
                 RaftCommand::Auth {
@@ -1033,48 +1119,7 @@ impl Node {
                 )?;
             }
             Event::Step(message, response) => {
-                // A leadership transfer can come before the tick after a membership change.
-                self.check_replica()?;
-                if self.options.join
-                    && self.state.applied == 0
-                    && self.raw.store().snapshot_index() == 0
-                    && message.get_msg_type() == MessageType::MsgAppend
-                {
-                    self.send(vec![Message {
-                        msg_type: MessageType::MsgAppendResponse as i32,
-                        to: message.from,
-                        from: self.options.id,
-                        term: message.term,
-                        index: message.index,
-                        reject: true,
-                        reject_hint: 0,
-                        // The log of the leader can start at index 1. Raft then sends no snapshot
-                        // unless the new member asks for one.
-                        request_snapshot: message.commit,
-                        ..Default::default()
-                    }]);
-                    let _ = response.send(Ok(json!({"accepted": false})));
-                } else if message.to != self.options.id
-                    || message.from == self.options.id
-                    || !self.options.peers.contains_key(&message.from)
-                    || self.blocked.contains(&message.from)
-                    || !self.admits_peer(&message)
-                    || self.log.peer_waiters() + step_responses.len() >= 256
-                {
-                    let _ = response.send(Err(self.error("peer message rejected")));
-                } else {
-                    let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
-                    match self.step_peer(message) {
-                        Ok(()) if snapshot => step_responses.push(response),
-                        Ok(()) => {
-                            // HTTP receipt is not a Raft vote or append acknowledgement.
-                            let _ = response.send(Ok(json!({"accepted": true})));
-                        }
-                        Err(error) => {
-                            let _ = response.send(Err(self.error(&error.to_string())));
-                        }
-                    }
-                }
+                self.step_incoming(message, step_responses, StepReply::Oneshot(response))?;
             }
             Event::SubscribeWatch(response) => {
                 let _ = response.send(self.watch_feed.subscribe());

@@ -88,7 +88,7 @@ impl<T: Send + Sync + 'static> Watched<T> {
     }
 
     /// The last good value, without a check.
-    pub(super) fn last(&self) -> Arc<T> {
+    pub(crate) fn last(&self) -> Arc<T> {
         self.0.lock().value.clone()
     }
 }
@@ -96,7 +96,7 @@ impl<T: Send + Sync + 'static> Watched<T> {
 #[cfg(test)]
 impl<T: Send + Sync + 'static> Watched<T> {
     /// Make the next call check the files.
-    pub(super) fn expire(&self) {
+    pub(crate) fn expire(&self) {
         self.0.lock().checked = Instant::now() - CHECK_INTERVAL;
     }
 }

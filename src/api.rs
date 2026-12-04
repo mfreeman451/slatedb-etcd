@@ -30,6 +30,8 @@ pub struct ApiState {
     pub(crate) replica: bool,
     /// Serve the fault controls under `/debug`. Off unless a test cluster enables them.
     pub(crate) fault_controls: bool,
+    /// Bound port of this member's dedicated `longshore::tcp` Raft peer listener, if active.
+    pub(crate) raft_tcp_port: Option<u16>,
 }
 
 impl ApiState {
@@ -69,7 +71,7 @@ impl Refusals {
     }
 
     /// Count a refusal of `peer` store, and log an error at most once per interval.
-    fn record(&self, local: &crate::peer::Identity, peer: Option<&str>) {
+    pub(crate) fn record(&self, local: &crate::peer::Identity, peer: Option<&str>) {
         self.counter.inc();
         let now = std::time::Instant::now();
         let mut logged = self.logged.lock().unwrap();
@@ -104,6 +106,7 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/kv", post(propose))
         .route("/raft", post(raft_message))
+        .route("/raft/tcp", get(raft_tcp_info))
         .route(crate::peer::COVERED_ROUTE, post(covered_snapshot))
         .route("/raft/view-ack", post(view_ack))
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
@@ -161,6 +164,16 @@ async fn propose(State(state): State<ApiState>, Json(request): Json<Request>) ->
 fn admit(state: &ApiState, headers: &HeaderMap) -> Result<(), &'static str> {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     state.admit(header(crate::peer::CLUSTER), header(crate::peer::STORE))
+}
+
+async fn raft_tcp_info(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    match state.raft_tcp_port {
+        Some(port) => Json(serde_json::json!({ "port": port })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn raft_message(State(state): State<ApiState>, headers: HeaderMap, body: Bytes) -> Response {

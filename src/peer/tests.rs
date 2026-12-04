@@ -52,6 +52,7 @@ async fn server_with(
         prober: None,
         replica: false,
         fault_controls: false,
+        raft_tcp_port: None,
     });
     let task = tokio::spawn(crate::tls::serve(listener, router, None));
     (address, received, task, refused)
@@ -775,4 +776,45 @@ async fn a_full_client_queue_does_not_drop_peer_frames() {
         received.recv().await,
         Some(Event::ViewAck { member: 2, .. })
     ));
+}
+
+#[tokio::test]
+async fn peer_tcp_falls_back_to_grpc_when_endpoint_returns_404() {
+    // The test server advertises `raft_tcp_port: None`, so `GET /raft/tcp` returns 404.
+    let (address, mut received, server) = server().await;
+    let (hub_events, _hub_rx) = mpsc::channel(16);
+    let refused = prometheus::IntCounter::new("refused_fallback", "Refused peer stores.").unwrap();
+    let hub = tcp::Hub::start(
+        "127.0.0.1:0".parse().unwrap(),
+        tcp::PeerAdmit {
+            identity: "stream-test".into(),
+            refusals: std::sync::Arc::new(crate::api::Refusals::new(refused)),
+        },
+        hub_events,
+        None,
+    )
+    .unwrap();
+    let transport_cfg = crate::tls::Transport::default();
+    transport_cfg.set_peer_tcp(hub.clone());
+
+    let (messages, queue) = mpsc::channel(16);
+    let (events, _completed) = mpsc::channel(16);
+    let sender = tokio::spawn(transport(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        transport_cfg,
+        Default::default(),
+    ));
+    messages.send(message(false)).await.unwrap();
+    step(&mut received, false)
+        .await
+        .send(Ok(json!({"accepted": true})))
+        .unwrap();
+    drop(messages);
+    sender.await.unwrap();
+    hub.shutdown();
+    server.abort();
 }

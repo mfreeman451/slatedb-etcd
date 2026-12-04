@@ -18,8 +18,9 @@ use crate::proto::peer::{
 };
 
 mod receive;
+pub(crate) mod tcp;
 
-pub(crate) fn decode_message(payload: bytes::Bytes) -> Result<Message> {
+pub(crate) fn decode_message(payload: impl bytes::Buf) -> Result<Message> {
     let message = Message::decode(payload)?;
     MessageType::try_from(message.msg_type)?;
     for entry in &message.entries {
@@ -200,6 +201,61 @@ pub(crate) async fn transport(
     .await;
 }
 
+enum TcpDiscovery {
+    Endpoint(std::net::SocketAddr, String),
+    Unsupported,
+    Failed,
+}
+
+async fn discover_tcp(
+    transport: &crate::tls::Transport,
+    base_url: &str,
+    identity: &Identity,
+) -> TcpDiscovery {
+    let Ok(parsed) = reqwest::Url::parse(base_url) else {
+        return TcpDiscovery::Failed;
+    };
+    let Some(host) = parsed.host_str() else {
+        return TcpDiscovery::Failed;
+    };
+    let host = host.trim_matches(['[', ']']).to_owned();
+    let client = match tokio::time::timeout(PROGRESS_TIMEOUT, transport.http()).await {
+        Ok(client) => client,
+        Err(_) => return TcpDiscovery::Failed,
+    };
+    let request = identity
+        .headers(client.get(format!("{base_url}/raft/tcp")))
+        .timeout(PROGRESS_TIMEOUT);
+    let Ok(response) = request.send().await else {
+        return TcpDiscovery::Failed;
+    };
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return TcpDiscovery::Unsupported;
+    }
+    if !response.status().is_success() {
+        return TcpDiscovery::Failed;
+    }
+    let remote_ip = response.remote_addr().map(|addr| addr.ip());
+    #[derive(serde::Deserialize)]
+    struct TcpInfo {
+        port: u16,
+    }
+    let Ok(info) = response.json::<TcpInfo>().await else {
+        return TcpDiscovery::Failed;
+    };
+    let addr = match remote_ip {
+        Some(ip) => std::net::SocketAddr::new(ip, info.port),
+        None => match tokio::net::lookup_host((host.as_str(), info.port)).await {
+            Ok(mut addrs) => match addrs.next() {
+                Some(addr) => addr,
+                None => return TcpDiscovery::Failed,
+            },
+            Err(_) => return TcpDiscovery::Failed,
+        },
+    };
+    TcpDiscovery::Endpoint(addr, host)
+}
+
 /// Send Raft messages to one peer.
 ///
 /// Like etcd, a changed peer URL applies when the sender dials again. A healthy stream keeps its
@@ -213,23 +269,191 @@ pub(crate) async fn transport_to(
     transport: crate::tls::Transport,
     traffic: std::sync::Arc<crate::metrics::PeerTraffic>,
 ) {
-    let current = address.borrow_and_update().clone();
+    let mut current = address.borrow_and_update().clone();
     let Ok(mut channel) = transport.channel(&current) else {
         report(&events, peer, false, false).await;
         return;
     };
-    let mut url = format!("{}/raft", crate::cluster::url(&current));
+    let mut base_url = crate::cluster::url(&current);
+    let mut url = format!("{base_url}/raft");
+    let mut cached_tcp: Option<(std::net::SocketAddr, String)> = None;
+    let mut tcp_unsupported = false;
     while let Some(first) = messages.recv().await {
         if address.has_changed().unwrap_or(false) {
             let next = address.borrow_and_update().clone();
             if let Ok(next_channel) = transport.channel(&next) {
+                current = next;
                 channel = next_channel;
-                url = format!("{}/raft", crate::cluster::url(&next));
+                base_url = crate::cluster::url(&current);
+                url = format!("{base_url}/raft");
+                cached_tcp = None;
+                tcp_unsupported = false;
             }
         }
         if first.get_msg_type() == MessageType::MsgSnapshot {
             spawn_snapshot(&transport, &url, &identity, first, &traffic, &events, peer);
             continue;
+        }
+        if !tcp_unsupported {
+            if let Some(hub) = transport.peer_tcp() {
+                let target = match cached_tcp.clone() {
+                    Some(target) => Some(target),
+                    None => match discover_tcp(&transport, &base_url, &identity).await {
+                        TcpDiscovery::Endpoint(addr, host) => {
+                            cached_tcp = Some((addr, host.clone()));
+                            Some((addr, host))
+                        }
+                        TcpDiscovery::Unsupported => {
+                            tcp_unsupported = true;
+                            None
+                        }
+                        TcpDiscovery::Failed => {
+                            failed(&events, peer, &mut messages, false, 1, &traffic).await;
+                            continue;
+                        }
+                    },
+                };
+                if let Some((addr, host)) = target {
+                    let Ok(mut stream) = hub.connect(addr, Some(host), identity.clone()).await
+                    else {
+                        cached_tcp = None;
+                        failed(&events, peer, &mut messages, false, 1, &traffic).await;
+                        continue;
+                    };
+                    let mut sent = 0_u64;
+                    let mut acknowledged = 0_u64;
+                    let start = Instant::now();
+                    let mut deadline = start + PROGRESS_TIMEOUT;
+                    let mut probe = Some((1, start));
+                    let mut next_probe = start + Duration::from_secs(5);
+                    let mut probe_due = false;
+                    let mut snapshot = None;
+                    let mut healthy = false;
+                    let mut closed = false;
+                    let mut sizes = VecDeque::new();
+                    let mut outstanding_bytes = 0usize;
+                    let result: Result<()> = async {
+                        let send = |stream: &tcp::PeerTcpStream,
+                                    message: Message,
+                                    sequence: u64|
+                         -> Result<usize> {
+                            let payload = message.encode_to_vec();
+                            let bytes = payload.len();
+                            stream.queue(sequence, payload)?;
+                            Ok(bytes)
+                        };
+                        let bytes = send(&stream, first, 1).inspect_err(|_| traffic.failed(1))?;
+                        sizes.push_back(bytes);
+                        outstanding_bytes += bytes;
+                        sent += 1;
+                        stream.flush();
+                        loop {
+                            if acknowledged == sent {
+                                if let Some(message) = snapshot.take() {
+                                    spawn_snapshot(
+                                        &transport, &url, &identity, message, &traffic, &events,
+                                        peer,
+                                    );
+                                }
+                            }
+                            tokio::select! {
+                                receipt = stream.next_receipt() => {
+                                    let mut seq = receipt.context("peer TCP stream closed")?;
+                                    let now = Instant::now();
+                                    loop {
+                                        ensure!(
+                                            Some(seq) == acknowledged.checked_add(1) && seq <= sent,
+                                            "peer receipt is out of order"
+                                        );
+                                        acknowledged = seq;
+                                        let bytes = sizes.pop_front().context("unexpected peer receipt")?;
+                                        outstanding_bytes -= bytes;
+                                        traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                                        if let Some((sequence, started)) = probe {
+                                            if acknowledged == sequence {
+                                                traffic.observe_rtt(peer, now - started);
+                                                probe = None;
+                                            }
+                                        }
+                                        let Some(next) = stream.try_next_receipt() else {
+                                            break;
+                                        };
+                                        seq = next;
+                                    }
+                                    deadline = now + PROGRESS_TIMEOUT;
+                                    probe_due |= now >= next_probe;
+                                    if !healthy {
+                                        report(&events, peer, false, true).await;
+                                        healthy = true;
+                                    }
+                                }
+                                message = messages.recv(), if sizes.len() < WINDOW && outstanding_bytes < BYTE_TARGET && snapshot.is_none() => {
+                                    let Some(mut next_msg) = message else { closed = true; return Ok(()); };
+                                    let mut queued_any = false;
+                                    loop {
+                                        if next_msg.get_msg_type() == MessageType::MsgSnapshot {
+                                            snapshot = Some(next_msg);
+                                            break;
+                                        }
+                                        if sent == acknowledged {
+                                            deadline = Instant::now() + PROGRESS_TIMEOUT;
+                                        }
+                                        sent = sent.checked_add(1).context("peer sequence exhausted")?;
+                                        if probe_due && probe.is_none() {
+                                            let now = Instant::now();
+                                            probe = Some((sent, now));
+                                            next_probe = now + Duration::from_secs(5);
+                                            probe_due = false;
+                                        }
+                                        let bytes = send(&stream, next_msg, sent).inspect_err(|_| traffic.failed(1))?;
+                                        sizes.push_back(bytes);
+                                        outstanding_bytes += bytes;
+                                        queued_any = true;
+                                        if sizes.len() >= WINDOW || outstanding_bytes >= BYTE_TARGET {
+                                            break;
+                                        }
+                                        match messages.try_recv() {
+                                            Ok(m) => next_msg = m,
+                                            Err(mpsc::error::TryRecvError::Empty) => break,
+                                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                                if queued_any {
+                                                    stream.flush();
+                                                }
+                                                closed = true;
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                    if queued_any {
+                                        stream.flush();
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(deadline), if acknowledged < sent => {
+                                    anyhow::bail!("peer stream made no progress");
+                                }
+                            }
+                        }
+                    }
+                    .await;
+                    if closed {
+                        return;
+                    }
+                    if result.is_err() {
+                        cached_tcp = None;
+                        let lost = sizes.len() + usize::from(snapshot.is_some());
+                        failed(
+                            &events,
+                            peer,
+                            &mut messages,
+                            snapshot.is_some(),
+                            lost,
+                            &traffic,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+            }
         }
         let mut client =
             TransportClient::new(channel.clone()).max_encoding_message_size(FRAME_LIMIT);

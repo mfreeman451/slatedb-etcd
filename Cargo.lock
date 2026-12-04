@@ -785,7 +785,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1013,6 +1013,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
 dependencies = [
  "byteorder",
+]
+
+[[package]]
+name = "generator"
+version = "0.8.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
+dependencies = [
+ "libc",
+ "log",
+ "windows-core 0.100.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1606,6 +1618,127 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "longshore"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "longshore_crc",
+ "longshore_dns",
+ "longshore_file",
+ "longshore_http_client",
+ "longshore_mailbox",
+ "longshore_s3",
+ "longshore_stream",
+ "longshore_tcp",
+ "longshore_tls",
+]
+
+[[package]]
+name = "longshore_common"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+
+[[package]]
+name = "longshore_crc"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+
+[[package]]
+name = "longshore_dns"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+]
+
+[[package]]
+name = "longshore_file"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+]
+
+[[package]]
+name = "longshore_http_client"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "longshore_stream",
+ "longshore_tls",
+]
+
+[[package]]
+name = "longshore_mailbox"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "loom",
+]
+
+[[package]]
+name = "longshore_s3"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "longshore_crc",
+ "longshore_dns",
+ "longshore_http_client",
+ "longshore_mailbox",
+ "longshore_stream",
+ "longshore_tls",
+ "loom",
+ "ring",
+]
+
+[[package]]
+name = "longshore_stream"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "longshore_tls",
+]
+
+[[package]]
+name = "longshore_tcp"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "longshore_common",
+ "longshore_stream",
+ "longshore_tls",
+]
+
+[[package]]
+name = "longshore_tls"
+version = "0.3.0"
+source = "git+https://github.com/carverauto/longshore.git?rev=929f8db714f4273651fb251dcce030e1dee47528#929f8db714f4273651fb251dcce030e1dee47528"
+dependencies = [
+ "aws-lc-sys",
+ "longshore_common",
+ "rustls",
+ "webpki-roots",
+]
+
+[[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1778,7 +1911,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2358,7 +2491,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2716,7 +2849,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2775,7 +2908,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2825,6 +2958,12 @@ checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -3133,6 +3272,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "libc",
+ "longshore",
  "lz4_flex",
  "prometheus 0.14.0",
  "prost",
@@ -3379,7 +3519,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4060,6 +4200,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4081,7 +4230,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4118,8 +4267,8 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0fdd3ddb90610c7638aa2b3a3ab2904fb9e5cdbecc643ddb3647212781c4ae3"
 dependencies = [
- "windows-implement",
- "windows-interface",
+ "windows-implement 0.60.2",
+ "windows-interface 0.59.3",
  "windows-link 0.1.3",
  "windows-result 0.3.4",
  "windows-strings 0.4.2",
@@ -4131,11 +4280,24 @@ version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
- "windows-implement",
- "windows-interface",
+ "windows-implement 0.60.2",
+ "windows-interface 0.59.3",
  "windows-link 0.2.1",
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-core"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
+dependencies = [
+ "windows-implement 0.100.0",
+ "windows-interface 0.100.0",
+ "windows-link 0.100.0",
+ "windows-result 0.100.0",
+ "windows-strings 0.100.0",
 ]
 
 [[package]]
@@ -4161,10 +4323,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-implement"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "windows-interface"
 version = "0.59.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4182,6 +4366,12 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "windows-numerics"
@@ -4212,6 +4402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
+dependencies = [
+ "windows-link 0.100.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4227,6 +4426,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
+dependencies = [
+ "windows-link 0.100.0",
 ]
 
 [[package]]

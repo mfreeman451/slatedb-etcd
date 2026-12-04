@@ -363,7 +363,7 @@ impl Server {
                 overlay_max_bytes: config.overlay_max_bytes,
                 view_retention: config.view_retention,
                 restore,
-                transport,
+                transport: transport.clone(),
                 raft_timing: config.raft_timing,
             },
             events.clone(),
@@ -380,17 +380,31 @@ impl Server {
         };
         #[cfg(test)]
         let apply_hold = node.apply_hold();
+        let refusals = std::sync::Arc::new(crate::api::Refusals::new(
+            node.metrics.refused_peer_stores.clone(),
+        ));
+        let peer_tcp_tls = peer_options.longshore_peer_tls()?;
+        let peer_tcp_hub = crate::peer::tcp::Hub::start(
+            SocketAddr::new(peer_address.ip(), 0),
+            crate::peer::tcp::PeerAdmit {
+                identity: node.identity(),
+                refusals: refusals.clone(),
+            },
+            peer_events.clone(),
+            peer_tcp_tls,
+        )?;
+        transport.set_peer_tcp(peer_tcp_hub.clone());
+        let raft_tcp_port = Some(peer_tcp_hub.listen_addr().port());
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
             peer: node.identity(),
-            refusals: std::sync::Arc::new(crate::api::Refusals::new(
-                node.metrics.refused_peer_stores.clone(),
-            )),
+            refusals,
             shared: node.shared_source(),
             prober: node.write_prober(),
             replica: config.replica,
             fault_controls: config.fault_controls,
+            raft_tcp_port,
         });
         // Peer gRPC has no RPC metrics; diagnostics paths never collide with gRPC services.
         let peer_app = App::new(
@@ -440,6 +454,22 @@ impl Server {
                 stopped(stop.subscribe()),
             ));
         }
+        tasks.spawn({
+            let hub = peer_tcp_hub;
+            let stop_rx = stop.subscribe();
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = stopped(stop_rx.clone()) => break,
+                        _ = tick.tick() => hub.sync_tls().await,
+                    }
+                }
+                let _ = tokio::task::spawn_blocking(move || hub.shutdown()).await;
+                Ok(())
+            }
+        });
         tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
         tasks.spawn(crate::tls::serve_until(
             listener,

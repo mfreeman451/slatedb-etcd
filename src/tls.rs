@@ -35,6 +35,8 @@ pub struct Transport {
     /// Mutual TLS peer connections. They reload when the certificate, key, or CA files change.
     peer_tls: Option<Arc<Watched<PeerClients>>>,
     http: reqwest::Client,
+    /// Optional dedicated longshore TCP peer hub for hot Raft frame streams.
+    peer_tcp: Arc<std::sync::OnceLock<Arc<crate::peer::tcp::Hub>>>,
 }
 
 #[derive(Clone)]
@@ -138,6 +140,75 @@ fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
     })
 }
 
+/// Peer TLS configurations built for `longshore::tcp` (both client and server sides).
+#[derive(Clone)]
+pub(crate) struct LongshorePeerTls {
+    pub client: longshore::tls::handshake::ClientSetup,
+    pub server: longshore::tls::handshake::ServerSetup,
+}
+
+impl LongshorePeerTls {
+    pub(crate) fn to_tcp_tls(&self) -> longshore::tcp::Tls {
+        longshore::tcp::Tls::new()
+            .with_client(self.client.clone())
+            .with_server(self.server.clone())
+    }
+}
+
+fn load_longshore_peer_tls(
+    cert: &Path,
+    key: &Path,
+    ca: Option<&Path>,
+    auto_tls: bool,
+) -> Result<LongshorePeerTls> {
+    let provider = longshore::tls::record::Provider::preferred();
+    let crypto = longshore::tls::handshake::crypto_provider(provider)
+        .map_err(|err| anyhow::anyhow!("cannot initialize longshore TLS provider: {err:?}"))?;
+    let certificates = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let server_key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+    let server_builder = rustls::ServerConfig::builder_with_provider(crypto.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let server_cfg = match ca {
+        Some(ca_path) => {
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots(ca_path)?),
+                crypto.clone(),
+            )
+            .build()?;
+            server_builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certificates.clone(), server_key)?
+        }
+        None => server_builder
+            .with_no_client_auth()
+            .with_single_cert(certificates.clone(), server_key)?,
+    };
+    let server = longshore::tls::handshake::ServerSetup::from_config_using(provider, server_cfg)
+        .map_err(|err| anyhow::anyhow!("cannot configure longshore server TLS: {err:?}"))?;
+    let client_cfg = if auto_tls {
+        rustls::ClientConfig::builder_with_provider(crypto.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(self_signed::SelfSigned::with_provider(
+                crypto,
+            )))
+            .with_no_client_auth()
+    } else {
+        let ca_path = ca.context("peer TLS requires a trusted CA")?;
+        let client_key =
+            PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+        rustls::ClientConfig::builder_with_provider(crypto)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots(ca_path)?)
+            .with_client_auth_cert(certificates, client_key)?
+    };
+    let client = longshore::tls::handshake::ClientSetup::from_config_using(provider, client_cfg)
+        .map_err(|err| anyhow::anyhow!("cannot configure longshore client TLS: {err:?}"))?;
+    Ok(LongshorePeerTls { client, server })
+}
+
 impl Options {
     /// The listener TLS configuration. It reloads when the certificate, key, or CA files change.
     pub fn server(&self) -> Result<Option<Arc<ServerTls>>> {
@@ -175,7 +246,7 @@ impl Options {
         if self.auto_tls.is_some() {
             let config = rustls::ClientConfig::builder()
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(self_signed::SelfSigned))
+                .with_custom_certificate_verifier(Arc::new(self_signed::SelfSigned::ring()))
                 .with_no_client_auth();
             let http = reqwest::Client::builder()
                 .https_only(true)
@@ -185,6 +256,7 @@ impl Options {
                 auto_tls: Some(ClientTlsConfig::new()),
                 peer_tls: None,
                 http,
+                peer_tcp: Arc::new(std::sync::OnceLock::new()),
             });
         }
         let ca = self.ca.clone().context("peer TLS requires a trusted CA")?;
@@ -198,11 +270,42 @@ impl Options {
             auto_tls: None,
             peer_tls: Some(Arc::new(clients)),
             http,
+            peer_tcp: Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    /// Build a reloadable `longshore::tcp` peer TLS setup (both client and server sides).
+    /// Returns `Ok(None)` when peer TLS is disabled.
+    pub(crate) fn longshore_peer_tls(&self) -> Result<Option<Arc<Watched<LongshorePeerTls>>>> {
+        let Some(cert) = self.cert.clone() else {
+            return Ok(None);
+        };
+        let key = self.key.clone().context("peer TLS requires a key")?;
+        let auto_tls = self.auto_tls.is_some();
+        let ca = if auto_tls {
+            None
+        } else {
+            Some(self.ca.clone().context("peer TLS requires a trusted CA")?)
+        };
+        let mut paths = vec![cert.clone(), key.clone()];
+        paths.extend(ca.clone());
+        let watched = Watched::open(paths, move || {
+            load_longshore_peer_tls(&cert, &key, ca.as_deref(), auto_tls)
+        })?;
+        Ok(Some(Arc::new(watched)))
     }
 }
 
 impl Transport {
+    /// Attach the dedicated `longshore::tcp` peer hub to this transport and all its clones.
+    pub(crate) fn set_peer_tcp(&self, hub: Arc<crate::peer::tcp::Hub>) {
+        let _ = self.peer_tcp.set(hub);
+    }
+
+    /// Return the dedicated `longshore::tcp` peer hub, if active.
+    pub(crate) fn peer_tcp(&self) -> Option<&Arc<crate::peer::tcp::Hub>> {
+        self.peer_tcp.get()
+    }
     /// The HTTP client for peer requests, with the current peer TLS files.
     pub async fn http(&self) -> reqwest::Client {
         match &self.peer_tls {
@@ -259,7 +362,7 @@ impl Transport {
         let mut endpoint = Endpoint::from_shared(url)?.timeout(Duration::from_secs(10));
         if let Some(tls) = &self.auto_tls {
             endpoint = endpoint
-                .tls_config_with_verifier(tls.clone(), Arc::new(self_signed::SelfSigned))?;
+                .tls_config_with_verifier(tls.clone(), Arc::new(self_signed::SelfSigned::ring()))?;
         }
         Ok(endpoint.connect_lazy())
     }

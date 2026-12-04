@@ -40,7 +40,7 @@ pub(super) async fn run(
                 }
                 sequence = frame.sequence;
                 let size = frame.payload.len();
-                let message = decode_message(frame.payload.into())
+                let message = decode_message(frame.payload.as_slice())
                     .map_err(|_| Status::invalid_argument("invalid Raft message"))?;
                 if message.get_msg_type() == MessageType::MsgSnapshot {
                     return Err(Status::invalid_argument("snapshots require the durable endpoint"));
