@@ -73,6 +73,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | `batch` | Hold the rows of one state write |
 | `error` and `storage_fault` | Define the request error and classify storage errors |
 | `storage`, `peer`, `tls`, and `object` | Bind durable logs, transport, security, and objects |
+| `object/longshore` | Adapt `longshore` S3 I/O to SlateDB's `ObjectStore` trait |
 | `object/cluster_claim` | Create and check the cluster claim, `shared/owner.json` |
 | `peer/receive` | Bound incoming Raft work and return ordered processing receipts |
 

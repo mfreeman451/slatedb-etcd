@@ -11,8 +11,11 @@ for an S3 upload. S3 stores one shared state of the cluster, not a shared Raft l
 Use `--s3-endpoint https://ENDPOINT` for a compatible service. The bucket must already exist.
 The endpoint cannot contain credentials, a path, a query, or a fragment.
 `--s3-allow-http` permits plaintext only for an isolated test service.
+The adapter puts the bucket in the request path. Without a custom endpoint, it uses
+`s3.<region>.amazonaws.com`.
 
-`--s3-prefix` defaults to `slatedb-etcd`. The effective cluster prefix is:
+`--s3-prefix` defaults to `slatedb-etcd` and must be at most 256 bytes. This bound keeps cluster
+and SlateDB keys within `longshore`'s 511-byte encoded key limit. The effective cluster prefix is:
 
 ```text
 <prefix>/<sha256(cluster-id)>/
@@ -40,14 +43,20 @@ Replace that member from the surviving quorum. Do not treat its S3 prefix as a c
 
 ## Credentials and retries
 
-Credentials come from AWS access-key, session-token, web-identity, container-identity, or instance
-metadata providers. Shared AWS profile files are not read by this adapter.
+The S3 adapter uses `longshore` over `io_uring` on Linux (falling back to `PosixIo` `epoll` if the
+kernel or memory-lock limit refuses `io_uring`) and `PosixIo` `kqueue` on macOS.
+
+Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional
+`AWS_SESSION_TOKEN`. Shared AWS profile files, web-identity, container-identity, and instance
+metadata providers are not read by this adapter.
 Secret values have no command-line flags and do not appear in the binding file.
 Grant access to the cluster prefix as the [shared state guide](shared-state-guide.md) states.
 Conditional object creation and update must work correctly.
 
-The HTTP client uses a three-second connection timeout and a ten-second request timeout.
-It permits two retries within a fifteen-second retry window. SlateDB adds three operation retries.
+Each HTTP request uses a ten-second timeout, and the adapter makes up to three attempts. Exact
+PUT, HEAD, and GET operations also cap retries at a fifteen-second deadline after dispatch from
+the worker queue. List, delete, copy, and multipart operations use only the attempt limit and
+per-request timeout. SlateDB adds three operation retries.
 These are per-operation bounds, not an end-to-end outage deadline.
 SlateDB can continue to retry an SST upload. Compaction and administration can wait for storage.
 Backpressure can eventually stop writes during a long outage. This is not an availability promise

@@ -4,17 +4,16 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slatedb::object_store::aws::AmazonS3Builder;
-use slatedb::object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, RetryConfig};
+use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode};
 
 pub(crate) mod cluster_claim;
 #[cfg(test)]
 pub(crate) mod faults;
+mod longshore;
 
 use cluster_claim::Claimed;
 
@@ -43,7 +42,8 @@ pub struct Args {
     /// S3 bucket for state objects. The local Raft log remains required.
     #[arg(long)]
     pub s3_bucket: Option<String>,
-    /// S3 region. Credentials use AWS environment variables or workload identity.
+    /// S3 region. Credentials use AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optional
+    /// AWS_SESSION_TOKEN. This adapter does not read web-identity, container-identity, or IMDS.
     #[arg(long, default_value = "us-east-1")]
     pub s3_region: String,
     /// S3 service endpoint. Omit this option for AWS S3.
@@ -77,6 +77,10 @@ impl Args {
     }
 }
 
+/// Maximum S3 prefix length in bytes. Cluster and SlateDB keys under `<prefix>/<sha256>/` then
+/// fit within `longshore`'s 511-byte encoded key limit and list query limits.
+const MAX_S3_PREFIX_BYTES: usize = 256;
+
 impl S3 {
     pub fn validate(&mut self) -> Result<()> {
         ensure!(
@@ -106,6 +110,10 @@ impl S3 {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_/.".contains(&c)),
             "invalid S3 prefix"
+        );
+        ensure!(
+            self.prefix.len() <= MAX_S3_PREFIX_BYTES,
+            "S3 prefix must be at most {MAX_S3_PREFIX_BYTES} bytes"
         );
         if let Some(endpoint) = &mut self.endpoint {
             let url = reqwest::Url::parse(endpoint).context("invalid S3 endpoint")?;
@@ -138,43 +146,9 @@ impl S3 {
     }
 
     pub fn store(&self) -> Result<Arc<dyn ObjectStore>> {
-        // Read credential settings only. Endpoint and TLS policy come from validated options.
-        let mut builder = AmazonS3Builder::new();
-        for name in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
-            "AWS_ROLE_ARN",
-            "AWS_ROLE_SESSION_NAME",
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-        ] {
-            if let Ok(value) = std::env::var(name) {
-                builder = builder.with_config(name.to_ascii_lowercase().parse()?, value);
-            }
-        }
-        if let Some(endpoint) = &self.endpoint {
-            builder = builder.with_endpoint(endpoint);
-        }
-        Ok(Arc::new(
-            builder
-                .with_bucket_name(&self.bucket)
-                .with_region(&self.region)
-                .with_client_options(
-                    ClientOptions::new()
-                        .with_allow_http(self.allow_http)
-                        .with_connect_timeout(Duration::from_secs(3))
-                        .with_timeout(Duration::from_secs(10)),
-                )
-                .with_retry(RetryConfig {
-                    max_retries: 2,
-                    retry_timeout: Duration::from_secs(15),
-                    ..Default::default()
-                })
-                .build()?,
-        ))
+        let mut config = self.clone();
+        config.validate()?;
+        longshore::open(&config)
     }
 }
 
@@ -558,6 +532,35 @@ mod tests {
             let mut config = s3();
             config.prefix = prefix.into();
             assert!(config.validate().is_err());
+        }
+        let mut max_prefix = s3();
+        max_prefix.prefix = "a".repeat(256);
+        assert!(max_prefix.validate().is_ok());
+        for len in [257, 450] {
+            let mut too_long = s3();
+            too_long.prefix = "a".repeat(len);
+            assert_eq!(
+                too_long.validate().unwrap_err().to_string(),
+                "S3 prefix must be at most 256 bytes"
+            );
+            assert_eq!(
+                too_long.store().unwrap_err().to_string(),
+                "S3 prefix must be at most 256 bytes"
+            );
+        }
+        for endpoint in [
+            "https://gateway.example/team-a",
+            "https://user:secret@gateway.example",
+            "https://gateway.example?token=secret",
+            "https://gateway.example#fragment",
+        ] {
+            let mut config = s3();
+            config.allow_http = false;
+            config.endpoint = Some(endpoint.into());
+            assert_eq!(
+                config.store().unwrap_err().to_string(),
+                "S3 endpoint must be an origin URL; HTTP requires --s3-allow-http"
+            );
         }
     }
 }

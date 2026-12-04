@@ -34,6 +34,7 @@ async fn server_with(
     tokio::task::JoinHandle<Result<()>>,
     prometheus::IntCounter,
 ) {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (peers, received) = mpsc::channel(256);
