@@ -939,8 +939,7 @@ The task does not wait for the close of a failed writer. A close joins the SST u
 runs in the background until its I/O ends. At most one such close is pending: a newer one
 aborts the older one, whose writer later epochs fenced. A shutdown waits for it at most 5 s. A
 backend whose calls hang forever with no error can keep old SlateDB workers, because the fence
-cannot end a pending put. Only a timeout at the object store call bounds them. S3 calls time out
-after 10 s.
+cannot end a pending put. See [S3 retry limits](remote-storage.md#credentials-and-retries).
 
 Due storage work that makes no durable progress for 30 s also counts. Each step of the writer
 task has its own timer: the read of the bootstrap marker and claim, the open, the first reads

@@ -11,6 +11,8 @@ for an S3 upload. S3 stores one shared state of the cluster, not a shared Raft l
 Use `--s3-endpoint https://ENDPOINT` for a compatible service. The bucket must already exist.
 The endpoint cannot contain credentials, a path, a query, or a fragment.
 `--s3-allow-http` permits plaintext only for an isolated test service.
+The adapter puts the bucket in the request path. Without a custom endpoint, it uses
+`s3.<region>.amazonaws.com`.
 
 `--s3-prefix` defaults to `slatedb-etcd` and must be at most 256 bytes. This bound keeps cluster
 and SlateDB keys within `longshore`'s 511-byte encoded key limit. The effective cluster prefix is:
